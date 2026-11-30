@@ -9,7 +9,11 @@
 //! - `regions`: `probe.rs` (`regions.txt`),
 //! - `pipeline`: `replay.rs` (`CreatePipeline` argument layout).
 //!
-//! No Windows dependencies; the capture is streamed, never loaded whole.
+//! No title dependencies; the capture is streamed, never loaded whole. The
+//! address-space calls a restore needs are one seam (`platform`), so the reader
+//! builds and runs on Windows as well as Linux.
+
+mod platform;
 
 pub mod args;
 pub mod event;
