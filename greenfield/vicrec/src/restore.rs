@@ -14,7 +14,7 @@ use crate::memfile::MemReader;
 use crate::regions::{self, Regions};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
-use std::os::unix::fs::FileExt;
+
 use std::path::Path;
 
 /// Where title memory lives. Addresses are the title's own.
@@ -71,11 +71,23 @@ pub struct Clip<B> {
 impl<B: MemoryBackend> MemoryBackend for Clip<B> {
     fn reserve(&mut self, base: u64, len: u64) -> io::Result<()> {
         let (s, e) = (base.max(self.start), (base + len).min(self.end));
-        if s < e { self.inner.reserve(s, e - s) } else { Ok(()) }
+        if s < e {
+            self.inner.reserve(s, e - s)
+        } else {
+            Ok(())
+        }
     }
     fn write(&mut self, addr: u64, data: &[u8]) -> io::Result<()> {
-        let (s, e) = (addr.max(self.start), (addr + data.len() as u64).min(self.end));
-        if s < e { self.inner.write(s, &data[(s - addr) as usize..(e - addr) as usize]) } else { Ok(()) }
+        let (s, e) = (
+            addr.max(self.start),
+            (addr + data.len() as u64).min(self.end),
+        );
+        if s < e {
+            self.inner
+                .write(s, &data[(s - addr) as usize..(e - addr) as usize])
+        } else {
+            Ok(())
+        }
     }
     fn committed(&self) -> u64 {
         self.inner.committed()
@@ -105,31 +117,17 @@ impl AnonMmap {
         Self::default()
     }
     fn region_of(&self, addr: u64) -> Option<(u64, u64)> {
-        self.reserved.range(..=addr).next_back().filter(|(b, l)| addr < **b + **l).map(|(b, l)| (*b, *l))
+        self.reserved
+            .range(..=addr)
+            .next_back()
+            .filter(|(b, l)| addr < **b + **l)
+            .map(|(b, l)| (*b, *l))
     }
 }
 
 impl MemoryBackend for AnonMmap {
     fn reserve(&mut self, base: u64, len: u64) -> io::Result<()> {
-        // SAFETY: MAP_FIXED_NOREPLACE never replaces an existing mapping.
-        let p = unsafe {
-            libc::mmap(
-                base as *mut libc::c_void,
-                len as usize,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE,
-                -1,
-                0,
-            )
-        };
-        if p == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        if p as u64 != base {
-            // Old kernels ignore the flag and treat it as a hint.
-            unsafe { libc::munmap(p, len as usize) };
-            return Err(io::Error::other(format!("mapped at {:#x}, not {base:#x}", p as u64)));
-        }
+        crate::platform::reserve_at(base, len)?;
         self.reserved.insert(base, len);
         Ok(())
     }
@@ -144,20 +142,11 @@ impl MemoryBackend for AnonMmap {
         let mut g = addr & !(GRANULE - 1);
         while g < end {
             if self.region_of(g).is_none() {
-                // SAFETY: MAP_FIXED_NOREPLACE never replaces a mapping.
-                let p = unsafe {
-                    libc::mmap(
-                        g as *mut libc::c_void,
-                        GRANULE as usize,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-                        -1,
-                        0,
-                    )
-                };
-                if p == libc::MAP_FAILED || p as u64 != g {
-                    return Err(io::Error::other(format!("{g:#x} is outside the reserved regions and cannot be mapped")));
-                }
+                crate::platform::map_rw_at(g, GRANULE).map_err(|_| {
+                    io::Error::other(format!(
+                        "{g:#x} is outside the reserved regions and cannot be mapped"
+                    ))
+                })?;
                 self.reserved.insert(g, GRANULE);
                 self.committed.insert(g);
                 self.auto += 1;
@@ -166,15 +155,11 @@ impl MemoryBackend for AnonMmap {
         }
         let mut g = addr & !(GRANULE - 1);
         while g < end {
-            if self.committed.insert(g) {
-                // SAFETY: the granule lies inside a range we reserved.
-                let r = unsafe {
-                    libc::mprotect(g as *mut libc::c_void, GRANULE as usize, libc::PROT_READ | libc::PROT_WRITE)
-                };
-                if r != 0 {
-                    self.committed.remove(&g);
-                    return Err(io::Error::last_os_error());
-                }
+            if self.committed.insert(g)
+                && let Err(e) = crate::platform::commit(g, GRANULE)
+            {
+                self.committed.remove(&g);
+                return Err(e);
             }
             g += GRANULE;
         }
@@ -226,14 +211,9 @@ pub struct HostMapping {
 }
 
 pub fn self_maps() -> Vec<HostMapping> {
-    let text = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-    text.lines()
-        .filter_map(|l| {
-            let mut f = l.split_whitespace();
-            let (s, e) = f.next()?.split_once('-')?;
-            let name = f.nth(4).unwrap_or("").to_owned();
-            Some(HostMapping { start: u64::from_str_radix(s, 16).ok()?, end: u64::from_str_radix(e, 16).ok()?, name })
-        })
+    crate::platform::self_maps()
+        .into_iter()
+        .map(|(start, end, name)| HostMapping { start, end, name })
         .collect()
 }
 
@@ -249,7 +229,10 @@ pub fn collisions(spans: &[(u64, u64)], maps: &[HostMapping]) -> Vec<Collision> 
     for &(s, e) in spans {
         for m in maps {
             if m.start < e && s < m.end {
-                out.push(Collision { span: (s, e), with: m.clone() });
+                out.push(Collision {
+                    span: (s, e),
+                    with: m.clone(),
+                });
             }
         }
     }
@@ -324,7 +307,11 @@ pub struct Report {
 
 /// Restores the capture in `folder` into `backend`, applying events up to
 /// the `upto_frames`-th present (`None`: all but the last present).
-pub fn restore(folder: &Path, backend: &mut dyn MemoryBackend, upto_frames: Option<u32>) -> io::Result<Report> {
+pub fn restore(
+    folder: &Path,
+    backend: &mut dyn MemoryBackend,
+    upto_frames: Option<u32>,
+) -> io::Result<Report> {
     let mut rep = Report::default();
     let regs: Regions = regions::load(&folder.join("regions.txt"))?;
     let spans = regs.merged();
@@ -346,7 +333,9 @@ pub fn restore(folder: &Path, backend: &mut dyn MemoryBackend, upto_frames: Opti
         true
     })?;
     rep.frames_in_capture = frames_total;
-    let upto = upto_frames.unwrap_or(frames_total.saturating_sub(1)).min(frames_total);
+    let upto = upto_frames
+        .unwrap_or(frames_total.saturating_sub(1))
+        .min(frames_total);
 
     let note = |rep: &mut Report, addr: u64, len: u64, r: io::Result<()>| match r {
         Ok(()) => rep.written.insert(addr, addr + len),
@@ -382,7 +371,12 @@ pub fn restore(folder: &Path, backend: &mut dyn MemoryBackend, upto_frames: Opti
                     let r = backend.write(addr, data);
                     note(&mut rep, addr, data.len() as u64, r);
                 }
-                Parsed::Same { addr, len, hash, offset } => {
+                Parsed::Same {
+                    addr,
+                    len,
+                    hash,
+                    offset,
+                } => {
                     rep.event_same += 1;
                     rep.event_same_bytes += len as u64;
                     let Some(f) = &same_file else {
@@ -390,7 +384,7 @@ pub fn restore(folder: &Path, backend: &mut dyn MemoryBackend, upto_frames: Opti
                         return false;
                     };
                     buf.resize(len as usize, 0);
-                    if let Err(e) = f.read_exact_at(&mut buf, offset) {
+                    if let Err(e) = crate::platform::read_exact_at(f, &mut buf, offset) {
                         err = Some(e);
                         return false;
                     }

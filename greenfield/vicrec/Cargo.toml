@@ -9,3 +9,15 @@ publish = false
 blake3 = "1"
 libc = "0.2"
 lz4_flex = "0.14"
+
+# The restore maps title memory at the title's own addresses: on Windows that is
+# VirtualAlloc and a VirtualQuery walk (src/platform.rs), the counterpart of the
+# mmap/mprotect the Linux side uses.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }

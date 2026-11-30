@@ -417,6 +417,7 @@ dependencies = [
  "blake3",
  "libc",
  "lz4_flex",
+ "windows-sys",
 ]
 
 [[package]]
